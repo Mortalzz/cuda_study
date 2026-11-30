@@ -15,8 +15,15 @@
 #define BM (TILE_Y * REG_TILING)   // block 覆盖的 C 行数
 #define BN (TILE_X * REG_TILING)   // block 覆盖的 C 列数
 #define BK TILE_K                  // K 方向 tile
+#define WT_BM 128
+#define WT_BN 128
+#define WT_BK 16
+#define WT_THREADS 256
+#define WT_TILING 8
 
-constexpr int THREADS = 1024;
+constexpr int WT_SMEM = 2 * (WT_BM *WT_BK + WT_BK *WT_BN) * sizeof(float); // 32 KiB
+
+constexpr int THREADS = TILE_Y * TILE_X;
 constexpr int SLOT_FLOATS = BM * BK + BK * BN;
 constexpr int SHARED_BYTES = 2 * SLOT_FLOATS * sizeof(float); // 64 KiB
 
@@ -175,20 +182,20 @@ __global__ void gemm_reg_tiling_gpu(float *a,float *b,float *c,int m,int n,int k
     }
 }
 
-template<int ROWS,int COLS>
-__device__ __forceinline__ void copy_tile_async(float (*dst)[COLS],float *src,int row_0,int col_0,int rows,int cols,int tid){
+template<int ROWS,int COLS,int NTHREADS = THREADS>
+__device__ __forceinline__ void copy_tile_async(float (*dst)[COLS],const float *  __restrict__ src,int row_0,int col_0,int rows,int cols,int tid){
     if(cols % 4 == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15u) ==0){
-        for(int idx = tid;idx< (ROWS * COLS) /4; idx +=THREADS){
+        for(int idx = tid;idx< (ROWS * COLS) /4; idx +=NTHREADS){
             int r = idx / (COLS / 4);
             int c = idx % (COLS / 4) *4 ;
             int gr = row_0 + r;
             int gc = col_0 + c;
-            bool valid = (gr < rows) && (gc + 3< cols);//疑似+3可以删除
+            bool valid = (gr < rows) && (gc + 3< cols);
             const float *p = valid ? src + std::size_t(gr) * cols + gc : src;
             __pipeline_memcpy_async(&dst[r][c],p,16,valid ? 0 : 16);
         }
     }else{
-        for (int idx = tid; idx < ROWS * COLS; idx += THREADS) {
+        for (int idx = tid; idx < ROWS * COLS; idx += NTHREADS) {
             int r = idx / COLS;
             int c = idx % COLS;
             int gr = row_0 + r;
@@ -200,15 +207,15 @@ __device__ __forceinline__ void copy_tile_async(float (*dst)[COLS],float *src,in
     }
 }
 
-__global__ void gemm_double_buffer_gpu(float *a,float *b,float *c,int m,int n,int k){
+__global__ __launch_bounds__(THREADS) void gemm_double_buffer_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
     extern __shared__ __align__(16) float smem[];
     auto sa = reinterpret_cast<float (*)[BM][BK]>(smem);
     auto sb = reinterpret_cast<float (*)[BK][BN]>(smem + 2 * BM * BK);
-    int tid = threadIdx.y * 32 + threadIdx.x;
-    int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;
-    int row = threadIdx.y * REG_TILING, col = threadIdx.x * REG_TILING;
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int row0 = blockIdx.y * BM, col0 = blockIdx.x * BN;//块起始
+    int row = threadIdx.y * REG_TILING, col = threadIdx.x * REG_TILING;//线程起始
     float acc[REG_TILING][REG_TILING] = {};
-    int tiles = k / BK + (k % BK != 0);
+    int tiles = k / BK + (k % BK != 0);//要拿多少次
 
     if(tiles > 0 ){
         copy_tile_async<BM,BK>(sa[0],a,row0,0,m,k,tid);
@@ -227,17 +234,28 @@ __global__ void gemm_double_buffer_gpu(float *a,float *b,float *c,int m,int n,in
                 __pipeline_commit();
             }
             //计算
+            float ar[2][REG_TILING],br[2][REG_TILING];
+            for(int ii = 0;ii<REG_TILING;ii++){
+                ar[0][ii] = sa[cur][row + ii][0];
+            }
+            for(int jj = 0;jj< REG_TILING;jj++){
+                br[0][jj] = sb[cur][0][col +jj];
+            }
+            #pragma unroll
             for(int kk=0;kk<BK;kk++){
-                float ar[REG_TILING],br[REG_TILING];
-                for(int ii =0;ii<REG_TILING;ii++){
-                    ar[ii] = sa[cur][row + ii][kk];
-                }
-                for(int jj =0;jj<REG_TILING;jj++){
-                    br[jj] = sb[cur][kk][col + jj];
+                int r_cur = kk & 1,r_next = r_cur ^1;
+                bool r_has_next = kk + 1 <BK;
+                if(r_has_next){
+                    for(int ii =0;ii<REG_TILING;ii++){
+                        ar[r_next][ii] = sa[cur][row + ii][kk + 1];
+                    }
+                    for(int jj =0;jj<REG_TILING;jj++){
+                        br[r_next][jj] = sb[cur][kk + 1][col + jj];
+                    }
                 }
                 for(int ii =0;ii<REG_TILING;ii++){
                     for(int jj = 0;jj<REG_TILING;jj++){
-                        acc[ii][jj] +=ar[ii] * br[jj];
+                        acc[ii][jj] +=ar[r_cur][ii] * br[r_cur][jj];
                     }
                 }
             }
@@ -247,12 +265,160 @@ __global__ void gemm_double_buffer_gpu(float *a,float *b,float *c,int m,int n,in
             }
         }
     }
-    for(int i =0;i<REG_TILING;i++){
-        for(int j =0;j<REG_TILING;j++){
+
+    if(n % 4 ==0 && (reinterpret_cast<std::uintptr_t>(c) & 15u) ==0){
+        #pragma unroll
+        for(int i =0;i<REG_TILING;i++){
             int gr = row0 + row + i;
-            int gc = col0 + col + j;
-            if(gr < m && gc <n){
-                c[std::size_t(gr) * n + gc] = acc[i][j];
+            int gc = col0 + col;
+            if(gr < m){
+                if(gc + 3 < n){
+                    *reinterpret_cast<float4*>(&c[gr * n + gc]) = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+                }else{
+                    for(int j =0;j< REG_TILING;j++){
+                        if(gc + j <n) c[gr * n + gc] = acc[i][j];
+                    }
+                }
+            }
+        }
+    }else{
+        for(int i=0;i<REG_TILING;i++){
+            int gr = row0 + row + i;
+            int gc = col0 + col;
+            if(gr >=m) continue;
+            for(int j=0;j<REG_TILING;j++){
+                if(gc + j <n) c[gr * n + gc + j] = acc[i][j];
+            }
+        }
+    }
+}
+
+
+__global__ __launch_bounds__(256) void gemm_warp_tiling_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
+    extern __shared__ __align__(16) float smem[];
+    auto sa = reinterpret_cast<float (*)[WT_BM][WT_BK]>(smem);
+    auto sb = reinterpret_cast<float (*)[WT_BK][WT_BN]>(smem + 2 * WT_BM * WT_BK);
+    int row_blk = blockIdx.y * WT_BM;
+    int col_blk = blockIdx.x * WT_BN;
+    int tid = threadIdx.x;
+    int warpid = tid / 32;
+    int laneid = tid % 32;
+    int warp_row = (warpid / 2) * 32;
+    int warp_col = (warpid % 2) * 64;
+    int row_0 = warp_row + (laneid / 8) * 4;
+    int row_1 = row_0 + 16;
+    int col_0 = warp_col + (laneid % 8) * 4;
+    int col_1 = col_0 + 32;
+    float acc[WT_TILING][WT_TILING] = {};
+    int tiles = k / WT_BK + (k % WT_BK != 0);//要拿多少次
+
+    if(tiles > 0 ){
+        copy_tile_async<WT_BM,WT_BK,256>(sa[0],a,row_blk,0,m,k,tid);
+        copy_tile_async<WT_BK,WT_BN,256>(sb[0],b,0,col_blk,k,n,tid);
+        __pipeline_commit();
+        __pipeline_wait_prior(0);
+        __syncthreads();
+
+        for(int tile = 0;tile < tiles;tile++){
+            int cur = tile & 1, next = cur ^ 1;
+            bool has_next = tile + 1 < tiles;
+            if(has_next){
+                int k0 = (tile + 1) * WT_BK;
+                copy_tile_async<WT_BM,WT_BK,256>(sa[next],a,row_blk,k0,m,k,tid);
+                copy_tile_async<WT_BK,WT_BN,256>(sb[next],b,k0,col_blk,k,n,tid);
+                __pipeline_commit();
+            }
+            //计算
+            float ar[2][WT_TILING],br[2][WT_TILING];
+            #pragma unroll
+            for(int ii = 0;ii<WT_TILING;ii++){
+                if(ii<4){
+                    ar[0][ii] = sa[cur][ii + row_0][0];
+                }else{
+                    ar[0][ii] = sa[cur][ii + row_1 - 4][0];
+                }
+            }
+            #pragma unroll
+            for(int jj = 0;jj< WT_TILING;jj++){
+                if(jj<4){
+                    br[0][jj] = sb[cur][0][jj + col_0];
+                }else{
+                    br[0][jj] = sb[cur][0][jj + col_1 - 4];
+                }
+            }
+            #pragma unroll
+            for(int kk=0;kk<WT_BK;kk++){
+                int r_cur = kk & 1,r_next = r_cur ^1;
+                bool r_has_next = kk + 1 <WT_BK;
+                if(r_has_next){
+                    #pragma unroll
+                    for(int ii = 0;ii<WT_TILING;ii++){
+                        if(ii<4){
+                            ar[r_next][ii] = sa[cur][ii + row_0][kk + 1];
+                        }else{
+                            ar[r_next][ii] = sa[cur][ii + row_1 - 4][kk + 1];
+                        }
+                    }
+                    #pragma unroll
+                    for(int jj = 0;jj< WT_TILING;jj++){
+                        if(jj<4){
+                            br[r_next][jj] = sb[cur][kk + 1][jj + col_0];
+                        }else{
+                            br[r_next][jj] = sb[cur][kk + 1][jj + col_1 - 4];
+                        }
+                    }
+                }
+                #pragma unroll
+                for(int ii =0;ii<WT_TILING;ii++){
+                    #pragma unroll
+                    for(int jj = 0;jj<WT_TILING;jj++){
+                        acc[ii][jj] +=ar[r_cur][ii] * br[r_cur][jj];
+                    }
+                }
+            }
+            if(has_next){
+                __pipeline_wait_prior(0);
+                __syncthreads();
+            }
+        }
+    }
+
+    if(n % 4 ==0 && (reinterpret_cast<std::uintptr_t>(c) & 15u) ==0){
+        #pragma unroll
+        for(int sub_m=0;sub_m<2;sub_m++){
+            #pragma unroll
+            for(int sub_n=0;sub_n<2;sub_n++){
+                int base_r = row_blk + (sub_m == 0 ? row_0 : row_1);
+                int base_c = col_blk + (sub_n == 0 ? col_0 : col_1);
+                #pragma unroll
+                for(int i =0;i<4;i++){
+                    if(base_r + i >=m) continue;
+                    if(base_c + 3 <n){
+                        *reinterpret_cast<float4*>(&c[(base_r + i) * n + base_c]) = make_float4(acc[sub_m *4 + i][sub_n *4], acc[sub_m *4 + i][sub_n *4 + 1], acc[sub_m *4 + i][sub_n *4 +2], acc[sub_m *4 + i][sub_n *4 +3]);
+                    }else{
+                        #pragma unroll
+                        for(int j=0;j<4;j++){
+                            if(base_c + j <n) c[(base_r + i) * n + base_c + j] = acc[sub_m *4 + i][sub_n * 4 + j];
+                        }
+                    }
+                }
+            }
+        }
+    }else{
+        #pragma unroll
+        for(int sub_m=0;sub_m<2;sub_m++){
+            #pragma unroll
+            for(int sub_n=0;sub_n<2;sub_n++){
+                int base_r = row_blk + (sub_m == 0 ? row_0 : row_1);
+                int base_c = col_blk + (sub_n == 0 ? col_0 : col_1);
+                #pragma unroll
+                for(int i=0;i<4;i++){
+                    if(base_r + i >=m) continue;
+                    #pragma unroll
+                    for(int j=0;j<4;j++){
+                        if(base_c + j <n) c[(base_r + i) * n + base_c + j] = acc[sub_m *4 + i][sub_n * 4 + j];
+                    }
+                }
             }
         }
     }
@@ -466,6 +632,61 @@ void gemm_double_buffer(int m,int n,int k){
     cudaFreeHost(comp);
 }
 
+void gemm_warp_tiling(int m,int n,int k){
+    float *a = nullptr;
+    float *b =nullptr;
+    float * c = nullptr;
+    float * comp =nullptr;
+    int mk = m*k;
+    int nk =n*k;
+    int mn =m*n;
+    cudaMallocHost(&a,sizeof(float) * mk);
+    cudaMallocHost(&b,sizeof(float) * nk);
+    cudaMallocHost(&c,sizeof(float) * mn);
+    cudaMallocHost(&comp,sizeof(float) * mn);
+
+    Init(a,mk);
+    Init(b,nk);
+    Init(c,mn,false);
+    Init(comp,mn,false);
+
+    float *dev_a = nullptr;
+    float *dev_b = nullptr;
+    float *dev_c = nullptr;
+    cudaMalloc(&dev_a,sizeof(float) * mk);
+    cudaMalloc(&dev_b,sizeof(float) * nk);
+    cudaMalloc(&dev_c,sizeof(float) * mn);
+    cudaMemcpy(dev_a,a,sizeof(float) * mk,cudaMemcpyHostToDevice);
+    cudaMemcpy(dev_b,b,sizeof(float) * nk,cudaMemcpyHostToDevice);
+    dim3 grid = dim3((n + WT_BN - 1) / WT_BN,  (m + WT_BM - 1) / WT_BM); 
+    dim3 block = dim3(WT_THREADS);
+    cudaFuncSetAttribute(gemm_warp_tiling_gpu,
+                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                     WT_SMEM);
+    gemm_warp_tiling_gpu<<<grid,block,WT_SMEM>>>(dev_a,dev_b,dev_c,m,n,k);
+    CUDA_CHECK(cudaGetLastError());       // 检查启动错误
+    CUDA_CHECK(cudaDeviceSynchronize()); // 调试时定位执行错误
+    cudaMemcpy(c,dev_c,sizeof(float) * mn,cudaMemcpyDeviceToHost);
+    gemm_cpu(a,b,comp,m,n,k);
+    if(equal(c,comp,m * n)){
+		std::cout<<"Functional GEMM_WARP_TILING Testing PASS!!!"<<std::endl;
+	}else{
+		std::cout<<"Functional GEMM_WARP_TILING Testing WRONG!!!"<<std::endl;
+	}
+    auto sgemm_warp_tiling = [&] { gemm_warp_tiling_gpu<<<grid,block,WT_SMEM>>>(dev_a,dev_b,dev_c,m,n,k); };
+    double bytes = (double)(m*k + k*n + m*n) * 4;
+    double flops = 2.0 * m * n * k;
+
+    benchmark("sgemm_warp_tiling" ,sgemm_warp_tiling,3,10, bytes,flops);
+    cudaFree(dev_a);
+    cudaFree(dev_b);
+    cudaFree(dev_c);
+    cudaFreeHost(a);
+    cudaFreeHost(b);
+    cudaFreeHost(c);
+    cudaFreeHost(comp);
+}
+
 int main(){
     int m = 1024;
     int n =2048;
@@ -474,4 +695,5 @@ int main(){
     //gemm_shared(m,n,k);
     //gemm_reg_tiling(m,n,k);
     gemm_double_buffer(m,n,k);
+    gemm_warp_tiling(m, n, k);
 }
