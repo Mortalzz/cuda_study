@@ -424,6 +424,163 @@ __global__ __launch_bounds__(256) void gemm_warp_tiling_gpu(const float * __rest
     }
 }
 
+__device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __restrict__ src,int row_0,int col_0,int rows,int cols,int tid){
+    if(cols % 4 == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15u) ==0){
+        #pragma unroll
+        for(int round = 0;round < 2;round++){
+            int idx = tid + round * 256;
+            int r = idx / (COLS / 4);
+            int c = idx % (COLS / 4) *4 ;
+            int gr = row_0 + r;
+            int gc = col_0 + c;
+            bool valid = (gr < rows) && (gc + 3< cols);
+            const float *p = valid ? src + std::size_t(gr) * cols + gc : src;
+            __pipeline_memcpy_async(&dst[round * 4],p,16,valid ? 0 : 16);
+        }
+    }else{
+        for (int idx = tid,round = 0; idx < 8;round++) {
+            int idx = tid + round * 256;
+            int r = idx / COLS;
+            int c = idx % COLS;
+            int gr = row_0 + r;
+            int gc = col_0 + c;
+            bool valid = gr < rows && gc < cols;
+            const float* p = valid ? src + std::size_t(gr) * cols + gc : src;
+            __pipeline_memcpy_async(&dst[round], p, 4, valid ? 0 : 4);
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
+    extern __shared__ __align__(16) float smem[];
+    auto sa = reinterpret_cast<float (*)[WT_BM][WT_BK]>(smem);
+    auto sb = reinterpret_cast<float (*)[WT_BK][WT_BN]>(smem + 2 * WT_BM * WT_BK);
+    int row_blk = blockIdx.y * WT_BM;
+    int col_blk = blockIdx.x * WT_BN;
+    int tid = threadIdx.x;
+    int warpid = tid / 32;
+    int laneid = tid % 32;
+    int warp_row = (warpid / 2) * 32;
+    int warp_col = (warpid % 2) * 64;
+    int row_0 = warp_row + (laneid / 8) * 4;
+    int row_1 = row_0 + 16;
+    int col_0 = warp_col + (laneid % 8) * 4;
+    int col_1 = col_0 + 32;
+    float acc[WT_TILING][WT_TILING] = {};
+    int tiles = k / WT_BK + (k % WT_BK != 0);//要拿多少次
+
+    if(tiles > 0 ){
+        copy_tile_async<WT_BM,WT_BK,256>(sa[0],a,row_blk,0,m,k,tid);
+        copy_tile_async<WT_BK,WT_BN,256>(sb[0],b,0,col_blk,k,n,tid);
+        __pipeline_commit();
+        __pipeline_wait_prior(0);
+        __syncthreads();
+
+        for(int tile = 0;tile < tiles;tile++){
+            int cur = tile & 1, next = cur ^ 1;
+            bool has_next = tile + 1 < tiles;
+            if(has_next){
+                int k0 = (tile + 1) * WT_BK;
+                copy_tile_async<WT_BM,WT_BK,256>(sa[next],a,row_blk,k0,m,k,tid);
+                copy_tile_async<WT_BK,WT_BN,256>(sb[next],b,k0,col_blk,k,n,tid);
+                __pipeline_commit();
+            }
+            //计算
+            float ar[2][WT_TILING],br[2][WT_TILING];
+            #pragma unroll
+            for(int ii = 0;ii<WT_TILING;ii++){
+                if(ii<4){
+                    ar[0][ii] = sa[cur][ii + row_0][0];
+                }else{
+                    ar[0][ii] = sa[cur][ii + row_1 - 4][0];
+                }
+            }
+            #pragma unroll
+            for(int jj = 0;jj< WT_TILING;jj++){
+                if(jj<4){
+                    br[0][jj] = sb[cur][0][jj + col_0];
+                }else{
+                    br[0][jj] = sb[cur][0][jj + col_1 - 4];
+                }
+            }
+            #pragma unroll
+            for(int kk=0;kk<WT_BK;kk++){
+                int r_cur = kk & 1,r_next = r_cur ^1;
+                bool r_has_next = kk + 1 <WT_BK;
+                if(r_has_next){
+                    #pragma unroll
+                    for(int ii = 0;ii<WT_TILING;ii++){
+                        if(ii<4){
+                            ar[r_next][ii] = sa[cur][ii + row_0][kk + 1];
+                        }else{
+                            ar[r_next][ii] = sa[cur][ii + row_1 - 4][kk + 1];
+                        }
+                    }
+                    #pragma unroll
+                    for(int jj = 0;jj< WT_TILING;jj++){
+                        if(jj<4){
+                            br[r_next][jj] = sb[cur][kk + 1][jj + col_0];
+                        }else{
+                            br[r_next][jj] = sb[cur][kk + 1][jj + col_1 - 4];
+                        }
+                    }
+                }
+                #pragma unroll
+                for(int ii =0;ii<WT_TILING;ii++){
+                    #pragma unroll
+                    for(int jj = 0;jj<WT_TILING;jj++){
+                        acc[ii][jj] +=ar[r_cur][ii] * br[r_cur][jj];
+                    }
+                }
+            }
+            if(has_next){
+                __pipeline_wait_prior(0);
+                __syncthreads();
+            }
+        }
+    }
+
+    if(n % 4 ==0 && (reinterpret_cast<std::uintptr_t>(c) & 15u) ==0){
+        #pragma unroll
+        for(int sub_m=0;sub_m<2;sub_m++){
+            #pragma unroll
+            for(int sub_n=0;sub_n<2;sub_n++){
+                int base_r = row_blk + (sub_m == 0 ? row_0 : row_1);
+                int base_c = col_blk + (sub_n == 0 ? col_0 : col_1);
+                #pragma unroll
+                for(int i =0;i<4;i++){
+                    if(base_r + i >=m) continue;
+                    if(base_c + 3 <n){
+                        *reinterpret_cast<float4*>(&c[(base_r + i) * n + base_c]) = make_float4(acc[sub_m *4 + i][sub_n *4], acc[sub_m *4 + i][sub_n *4 + 1], acc[sub_m *4 + i][sub_n *4 +2], acc[sub_m *4 + i][sub_n *4 +3]);
+                    }else{
+                        #pragma unroll
+                        for(int j=0;j<4;j++){
+                            if(base_c + j <n) c[(base_r + i) * n + base_c + j] = acc[sub_m *4 + i][sub_n * 4 + j];
+                        }
+                    }
+                }
+            }
+        }
+    }else{
+        #pragma unroll
+        for(int sub_m=0;sub_m<2;sub_m++){
+            #pragma unroll
+            for(int sub_n=0;sub_n<2;sub_n++){
+                int base_r = row_blk + (sub_m == 0 ? row_0 : row_1);
+                int base_c = col_blk + (sub_n == 0 ? col_0 : col_1);
+                #pragma unroll
+                for(int i=0;i<4;i++){
+                    if(base_r + i >=m) continue;
+                    #pragma unroll
+                    for(int j=0;j<4;j++){
+                        if(base_c + j <n) c[(base_r + i) * n + base_c + j] = acc[sub_m *4 + i][sub_n * 4 + j];
+                    }
+                }
+            }
+        }
+    }
+}
+
 void gemm_naive(int m,int n,int k){
     float *a = nullptr;
     float *b =nullptr;
