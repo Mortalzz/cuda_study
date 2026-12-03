@@ -20,9 +20,10 @@
 #define WT_BK 16
 #define WT_THREADS 256
 #define WT_TILING 8
+#define WT_SA_STRIDE (WT_BM + 4)
 
 constexpr int WT_SMEM = 2 * (WT_BM *WT_BK + WT_BK *WT_BN) * sizeof(float); // 32 KiB
-
+constexpr int WT_SA_SMEM = 2 * (WT_SA_STRIDE *WT_BK + WT_BK *WT_BN) * sizeof(float);
 constexpr int THREADS = TILE_Y * TILE_X;
 constexpr int SLOT_FLOATS = BM * BK + BK * BN;
 constexpr int SHARED_BYTES = 2 * SLOT_FLOATS * sizeof(float); // 64 KiB
@@ -424,37 +425,57 @@ __global__ __launch_bounds__(256) void gemm_warp_tiling_gpu(const float * __rest
     }
 }
 
+template<int ROWS,int COLS>
 __device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __restrict__ src,int row_0,int col_0,int rows,int cols,int tid){
-    if(cols % 4 == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15u) ==0){
-        #pragma unroll
-        for(int round = 0;round < 2;round++){
-            int idx = tid + round * 256;
-            int r = idx / (COLS / 4);
-            int c = idx % (COLS / 4) *4 ;
-            int gr = row_0 + r;
-            int gc = col_0 + c;
-            bool valid = (gr < rows) && (gc + 3< cols);
-            const float *p = valid ? src + std::size_t(gr) * cols + gc : src;
-            __pipeline_memcpy_async(&dst[round * 4],p,16,valid ? 0 : 16);
+    #pragma unroll
+    for(int round = 0;round < 2;round++){
+        int idx = tid + round *256;
+        int r = idx /(COLS / 4);
+        int c = idx %(COLS / 4) * 4;
+        int gr = row_0 + r;
+        int gc = col_0 + c;
+        if(cols % 4 == 0 && (reinterpret_cast<std::uintptr_t>(src) & 15u) ==0){
+            if(gr < rows && gc + 3 < cols){
+                float4 v = *reinterpret_cast<const float4*>(&src[gr * cols + gc]);
+                dst[round * 4] = v.x;
+                dst[round * 4 + 1] = v.y;
+                dst[round * 4 + 2] = v.z;
+                dst[round * 4 + 3] = v.w;
+            }else{
+                dst[round * 4] = 0;
+                dst[round * 4 + 1] = 0;
+                dst[round * 4 + 2] = 0;
+                dst[round * 4 + 3] = 0;
+            }
+        }else{
+            #pragma unroll
+            for(int i =0;i<4;i++){
+                if(gr < rows && gc + i < cols){
+                    dst[round * 4 + i] = src[gr * cols + gc + i];
+                }else{
+                    dst[round * 4 + i] = 0;
+                }
+            }
         }
-    }else{
-        for (int idx = tid,round = 0; idx < 8;round++) {
-            int idx = tid + round * 256;
-            int r = idx / COLS;
-            int c = idx % COLS;
-            int gr = row_0 + r;
-            int gc = col_0 + c;
-            bool valid = gr < rows && gc < cols;
-            const float* p = valid ? src + std::size_t(gr) * cols + gc : src;
-            __pipeline_memcpy_async(&dst[round], p, 4, valid ? 0 : 4);
-        }
+    }
+}
+template<int ROWS,int COLS>
+__device__ __forceinline__ void store_a_transpose(float (*dst)[COLS],float (*src),int tid,int row_0,int col_0){
+    #pragma unroll
+    for(inr round =0;round < 2;round ++){
+        int idx = tid + round * 256;
+        int r = idx / (COLS / 4);
+        int c = idx % (COLS / 4) * 4;
+        for(int j =0;j<4;j++){
+            dst[c + j][r] = src[round * 4 + j];
+        } 
     }
 }
 
 __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
     extern __shared__ __align__(16) float smem[];
-    auto sa = reinterpret_cast<float (*)[WT_BM][WT_BK]>(smem);
-    auto sb = reinterpret_cast<float (*)[WT_BK][WT_BN]>(smem + 2 * WT_BM * WT_BK);
+    auto sa = reinterpret_cast<float (*)[WT_BK][WT_SA_STRIDE]>(smem);
+    auto sb = reinterpret_cast<float (*)[WT_BK][WT_BN]>(smem + 2 * WT_BK * WT_SA_STRIDE);
     int row_blk = blockIdx.y * WT_BM;
     int col_blk = blockIdx.x * WT_BN;
     int tid = threadIdx.x;
@@ -468,9 +489,11 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
     int col_1 = col_0 + 32;
     float acc[WT_TILING][WT_TILING] = {};
     int tiles = k / WT_BK + (k % WT_BK != 0);//要拿多少次
+    float a_temp[2][8];
 
     if(tiles > 0 ){
-        copy_tile_async<WT_BM,WT_BK,256>(sa[0],a,row_blk,0,m,k,tid);
+        load_a_to_reg<WT_BM,WT_BK>(a_temp[0],a,row_blk,0,m,k,tid);
+        store_a_transpose<WT_BM,WT_BK>(sa[0],a_temp[0],tid,row_blk,0);
         copy_tile_async<WT_BK,WT_BN,256>(sb[0],b,0,col_blk,k,n,tid);
         __pipeline_commit();
         __pipeline_wait_prior(0);
@@ -481,7 +504,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
             bool has_next = tile + 1 < tiles;
             if(has_next){
                 int k0 = (tile + 1) * WT_BK;
-                copy_tile_async<WT_BM,WT_BK,256>(sa[next],a,row_blk,k0,m,k,tid);
+                load_a_to_reg<WT_BM,WT_BK>(a_temp[next],a,row_blk,k0,m,k,tid);
                 copy_tile_async<WT_BK,WT_BN,256>(sb[next],b,k0,col_blk,k,n,tid);
                 __pipeline_commit();
             }
@@ -534,6 +557,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
                 }
             }
             if(has_next){
+                store_a_transpose<WT_BM,WT_BK>(sa[next],a_temp[next],tid,row_blk,k0);
                 __pipeline_wait_prior(0);
                 __syncthreads();
             }
@@ -835,6 +859,61 @@ void gemm_warp_tiling(int m,int n,int k){
     double flops = 2.0 * m * n * k;
 
     benchmark("sgemm_warp_tiling" ,sgemm_warp_tiling,3,10, bytes,flops);
+    cudaFree(dev_a);
+    cudaFree(dev_b);
+    cudaFree(dev_c);
+    cudaFreeHost(a);
+    cudaFreeHost(b);
+    cudaFreeHost(c);
+    cudaFreeHost(comp);
+}
+
+void gemm_wt_trans(int m,int n,int k){
+    float *a = nullptr;
+    float *b =nullptr;
+    float * c = nullptr;
+    float * comp =nullptr;
+    int mk = m*k;
+    int nk =n*k;
+    int mn =m*n;
+    cudaMallocHost(&a,sizeof(float) * mk);
+    cudaMallocHost(&b,sizeof(float) * nk);
+    cudaMallocHost(&c,sizeof(float) * mn);
+    cudaMallocHost(&comp,sizeof(float) * mn);
+
+    Init(a,mk);
+    Init(b,nk);
+    Init(c,mn,false);
+    Init(comp,mn,false);
+
+    float *dev_a = nullptr;
+    float *dev_b = nullptr;
+    float *dev_c = nullptr;
+    cudaMalloc(&dev_a,sizeof(float) * mk);
+    cudaMalloc(&dev_b,sizeof(float) * nk);
+    cudaMalloc(&dev_c,sizeof(float) * mn);
+    cudaMemcpy(dev_a,a,sizeof(float) * mk,cudaMemcpyHostToDevice);
+    cudaMemcpy(dev_b,b,sizeof(float) * nk,cudaMemcpyHostToDevice);
+    dim3 grid = dim3((n + WT_BN - 1) / WT_BN,  (m + WT_BM - 1) / WT_BM); 
+    dim3 block = dim3(WT_THREADS);
+    cudaFuncSetAttribute(gemm_wt_trans_gpu,
+                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                     WT_SA_SMEM);
+    gemm_wt_trans_gpu<<<grid,block,WT_SA_SMEM>>>(dev_a,dev_b,dev_c,m,n,k);
+    CUDA_CHECK(cudaGetLastError());       // 检查启动错误
+    CUDA_CHECK(cudaDeviceSynchronize()); // 调试时定位执行错误
+    cudaMemcpy(c,dev_c,sizeof(float) * mn,cudaMemcpyDeviceToHost);
+    gemm_cpu(a,b,comp,m,n,k);
+    if(equal(c,comp,m * n)){
+		std::cout<<"Functional GEMM_WT_TRANS Testing PASS!!!"<<std::endl;
+	}else{
+		std::cout<<"Functional GEMM_WT_TRANS Testing WRONG!!!"<<std::endl;
+	}
+    auto sgemm_wt_trans = [&] { gemm_wt_trans_gpu<<<grid,block,WT_SA_SMEM>>>(dev_a,dev_b,dev_c,m,n,k); };
+    double bytes = (double)(m*k + k*n + m*n) * 4;
+    double flops = 2.0 * m * n * k;
+
+    benchmark("sgemm_wt_trans" ,sgemm_wt_trans,3,10, bytes,flops);
     cudaFree(dev_a);
     cudaFree(dev_b);
     cudaFree(dev_c);
