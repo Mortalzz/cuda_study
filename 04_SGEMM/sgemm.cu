@@ -513,9 +513,9 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
             #pragma unroll
             for(int ii = 0;ii<WT_TILING;ii++){
                 if(ii<4){
-                    ar[0][ii] = sa[cur][ii + row_0][0];
+                    ar[0][ii] = sa[cur][0][ii + row_0];
                 }else{
-                    ar[0][ii] = sa[cur][ii + row_1 - 4][0];
+                    ar[0][ii] = sa[cur][0][ii + row_1 - 4];
                 }
             }
             #pragma unroll
