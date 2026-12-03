@@ -459,8 +459,8 @@ __device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __rest
         }
     }
 }
-template<int ROWS,int COLS>
-__device__ __forceinline__ void store_a_transpose(float (*dst)[COLS],float (*src),int tid,int row_0,int col_0){
+template<int ROWS,int COLS,int SA_STRIDE>
+__device__ __forceinline__ void store_a_transpose(float (*dst)[SA_STRIDE],float (*src),int tid,int row_0,int col_0){
     #pragma unroll
     for(int round =0;round < 2;round ++){
         int idx = tid + round * 256;
@@ -493,7 +493,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
 
     if(tiles > 0 ){
         load_a_to_reg<WT_BM,WT_BK>(a_temp[0],a,row_blk,0,m,k,tid);
-        store_a_transpose<WT_BM,WT_BK>(sa[0],a_temp[0],tid,row_blk,0);
+        store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[0],a_temp[0],tid,row_blk,0);
         copy_tile_async<WT_BK,WT_BN,256>(sb[0],b,0,col_blk,k,n,tid);
         __pipeline_commit();
         __pipeline_wait_prior(0);
@@ -558,7 +558,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
             }
             if(has_next){
                 int k0 = (tile + 1) * WT_BK;
-                store_a_transpose<WT_BM,WT_BK>(sa[next],a_temp[next],tid,row_blk,k0);
+                store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[next],a_temp[next],tid,row_blk,k0);
                 __pipeline_wait_prior(0);
                 __syncthreads();
             }
