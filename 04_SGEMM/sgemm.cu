@@ -462,7 +462,7 @@ __device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __rest
 template<int ROWS,int COLS>
 __device__ __forceinline__ void store_a_transpose(float (*dst)[COLS],float (*src),int tid,int row_0,int col_0){
     #pragma unroll
-    for(inr round =0;round < 2;round ++){
+    for(int round =0;round < 2;round ++){
         int idx = tid + round * 256;
         int r = idx / (COLS / 4);
         int c = idx % (COLS / 4) * 4;
@@ -557,6 +557,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
                 }
             }
             if(has_next){
+                int k0 = (tile + 1) * WT_BK;
                 store_a_transpose<WT_BM,WT_BK>(sa[next],a_temp[next],tid,row_blk,k0);
                 __pipeline_wait_prior(0);
                 __syncthreads();
@@ -930,6 +931,7 @@ int main(){
     //gemm_naive(m,n,k);
     //gemm_shared(m,n,k);
     //gemm_reg_tiling(m,n,k);
-    gemm_double_buffer(m,n,k);
-    gemm_warp_tiling(m, n, k);
+    //gemm_double_buffer(m,n,k);
+    //gemm_warp_tiling(m, n, k);
+    gemm_wt_trans(m, n, k);
 }
