@@ -426,7 +426,7 @@ __global__ __launch_bounds__(256) void gemm_warp_tiling_gpu(const float * __rest
 }
 
 template<int ROWS,int COLS>
-__device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __restrict__ src,int row_0,int col_0,int rows,int cols,int tid){
+__device__ __forceinline__ void load_a_to_reg(float (*dst)[8],const float *  __restrict__ src,int row_0,int col_0,int rows,int cols,int tid){
     #pragma unroll
     for(int round = 0;round < 2;round++){
         int idx = tid + round *256;
@@ -460,19 +460,20 @@ __device__ __forceinline__ void load_a_to_reg(float (*dst),const float *  __rest
     }
 }
 template<int ROWS,int COLS,int SA_STRIDE>
-__device__ __forceinline__ void store_a_transpose(float (*dst)[SA_STRIDE],float (*src),int tid,int row_0,int col_0){
+__device__ __forceinline__ void store_a_transpose(float (*dst)[SA_STRIDE],float (*src)[8],int tid,int row_0,int col_0){
     #pragma unroll
     for(int round =0;round < 2;round ++){
         int idx = tid + round * 256;
         int r = idx / (COLS / 4);
         int c = idx % (COLS / 4) * 4;
+        #pragma unroll
         for(int j =0;j<4;j++){
             dst[c + j][r] = src[round * 4 + j];
         } 
     }
 }
 
-__global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
+__global__ __launch_bounds__(256,2) void gemm_wt_trans_gpu(const float * __restrict__ a,const float * __restrict__ b,float * __restrict__ c,int m,int n,int k){
     extern __shared__ __align__(16) float smem[];
     auto sa = reinterpret_cast<float (*)[WT_BK][WT_SA_STRIDE]>(smem);
     auto sb = reinterpret_cast<float (*)[WT_BK][WT_BN]>(smem + 2 * WT_BK * WT_SA_STRIDE);
@@ -489,11 +490,11 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
     int col_1 = col_0 + 32;
     float acc[WT_TILING][WT_TILING] = {};
     int tiles = k / WT_BK + (k % WT_BK != 0);//要拿多少次
-    float a_temp[2][8];
+    float a_temp[8];
 
     if(tiles > 0 ){
-        load_a_to_reg<WT_BM,WT_BK>(a_temp[0],a,row_blk,0,m,k,tid);
-        store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[0],a_temp[0],tid,row_blk,0);
+        load_a_to_reg<WT_BM,WT_BK>(a_temp,a,row_blk,0,m,k,tid);
+        store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[0],a_temp,tid,row_blk,0);
         copy_tile_async<WT_BK,WT_BN,256>(sb[0],b,0,col_blk,k,n,tid);
         __pipeline_commit();
         __pipeline_wait_prior(0);
@@ -504,7 +505,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
             bool has_next = tile + 1 < tiles;
             if(has_next){
                 int k0 = (tile + 1) * WT_BK;
-                load_a_to_reg<WT_BM,WT_BK>(a_temp[next],a,row_blk,k0,m,k,tid);
+                load_a_to_reg<WT_BM,WT_BK>(a_temp,a,row_blk,k0,m,k,tid);
                 copy_tile_async<WT_BK,WT_BN,256>(sb[next],b,k0,col_blk,k,n,tid);
                 __pipeline_commit();
             }
@@ -558,7 +559,7 @@ __global__ __launch_bounds__(256) void gemm_wt_trans_gpu(const float * __restric
             }
             if(has_next){
                 int k0 = (tile + 1) * WT_BK;
-                store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[next],a_temp[next],tid,row_blk,k0);
+                store_a_transpose<WT_BM,WT_BK,WT_SA_STRIDE>(sa[next],a_temp,tid,row_blk,k0);
                 __pipeline_wait_prior(0);
                 __syncthreads();
             }
